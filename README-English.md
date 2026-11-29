@@ -92,3 +92,6 @@ target\release\shop-api.exe   # defaults to http://127.0.0.1:8081 (override with
   persistence (currently in-process in-memory only; data is lost on
   restart) are not implemented.
 - Images are URL strings only; no file upload capability.
+
+## 2026-11-29 Update: REST abolished (Versionless Connect)
+The old `/v1/...` routes were removed; use `POST /open_shop.Shop/<Method>` with a JSON body (CreateSeller, CreateProduct, SearchProducts, GetProduct, CreateCart, GetCart, AddCartItem, RemoveCartItem). Old routes return 404. The tables above describe the old spec.

@@ -176,10 +176,81 @@ fn default_quantity() -> u32 {
     1
 }
 
+/// 公開の入口(Versionless Connect、REST全廃方針): `POST /open_shop.Shop/<Method>`、本文はJSON。
+/// 旧REST(`/v1/...`)は404。内部の処理(`dispatch`)は従来のハンドラを使い回す。
+/// メソッド: CreateSeller / CreateProduct / SearchProducts / GetProduct / CreateCart / GetCart / AddCartItem / RemoveCartItem
+fn route(method: &Method, path: &str, _query: &str, body: &[u8], state: &AppState) -> Response<BoxBody> {
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    match segments.as_slice() {
+        ["healthz"] if *method == Method::GET => dispatch(method, path, "", body, state),
+        ["open_shop.Shop", rpc] => {
+            if *method != Method::POST {
+                return json_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &serde_json::json!({ "error": "method_not_allowed", "message": "Connect calls use POST" }),
+                );
+            }
+            let j: serde_json::Value = if body.iter().all(|b| b.is_ascii_whitespace()) {
+                serde_json::json!({})
+            } else {
+                match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(e) => return bad_request("body", &format!("invalid JSON: {e}")),
+                }
+            };
+            let s = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            match *rpc {
+                "CreateSeller" => dispatch(&Method::POST, "/v1/sellers", "", body, state),
+                "CreateProduct" => dispatch(&Method::POST, "/v1/products", "", body, state),
+                "SearchProducts" => {
+                    let mut q = Vec::new();
+                    if let Some(o) = j.as_object() {
+                        for (k, v) in o {
+                            let val = match v {
+                                serde_json::Value::String(t) => t.clone(),
+                                serde_json::Value::Number(n) => n.to_string(),
+                                serde_json::Value::Bool(b) => b.to_string(),
+                                _ => continue,
+                            };
+                            q.push(format!("{}={}", percent_encode(k), percent_encode(&val)));
+                        }
+                    }
+                    dispatch(&Method::GET, "/v1/products/search", &q.join("&"), b"", state)
+                }
+                "GetProduct" => dispatch(&Method::GET, &format!("/v1/products/{}", s("id")), "", b"", state),
+                "CreateCart" => dispatch(&Method::POST, "/v1/carts", "", b"", state),
+                "GetCart" => dispatch(&Method::GET, &format!("/v1/carts/{}", s("id")), "", b"", state),
+                "AddCartItem" => dispatch(&Method::POST, &format!("/v1/carts/{}/items", s("cart_id")), "", body, state),
+                "RemoveCartItem" => dispatch(&Method::DELETE, &format!("/v1/carts/{}/items/{}", s("cart_id"), s("product_id")), "", b"", state),
+                _ => json_response(StatusCode::NOT_FOUND, &serde_json::json!({ "error": "not_found", "message": format!("unknown method {rpc}") })),
+            }
+        }
+        _ => json_response(
+            StatusCode::NOT_FOUND,
+            &serde_json::json!({
+                "error": "not_found",
+                "message": "unknown route; use POST /open_shop.Shop/{CreateSeller,CreateProduct,SearchProducts,GetProduct,CreateCart,GetCart,AddCartItem,RemoveCartItem} or GET /healthz",
+            }),
+        ),
+    }
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            o.push(b as char);
+        } else {
+            o.push_str(&format!("%{b:02X}"));
+        }
+    }
+    o
+}
+
 /// メソッド・パス・クエリ文字列・(POST/DELETE時の)ボディからルーティング
 /// を行い、レスポンスを組み立てる純粋関数。hyperの`Incoming`に依存しない
 /// ため単体テストで実サーバーを起動せずに検証できる。
-fn route(method: &Method, path: &str, query: &str, body: &[u8], state: &AppState) -> Response<BoxBody> {
+fn dispatch(method: &Method, path: &str, query: &str, body: &[u8], state: &AppState) -> Response<BoxBody> {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
 
     match (method, segments.as_slice()) {
@@ -642,7 +713,7 @@ mod tests {
     }
 
     fn register_individual_seller(state: &AppState) -> String {
-        let resp = route(
+        let resp = dispatch(
             &Method::POST,
             "/v1/sellers",
             "",
@@ -672,7 +743,7 @@ mod tests {
         if condition == "used" {
             body["used_condition_note"] = serde_json::json!("多少の使用感あり");
         }
-        let resp = route(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), state);
+        let resp = dispatch(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), state);
         assert_eq!(resp.status(), StatusCode::OK);
         tokio_test_block_on(async { body_json(resp).await["id"].as_str().unwrap().to_string() })
     }
@@ -686,7 +757,7 @@ mod tests {
     #[test]
     fn healthz_returns_ok() {
         let state = empty_state();
-        let resp = route(&Method::GET, "/healthz", "", b"", &state);
+        let resp = dispatch(&Method::GET, "/healthz", "", b"", &state);
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
@@ -701,7 +772,7 @@ mod tests {
     #[test]
     fn create_seller_business_succeeds() {
         let state = empty_state();
-        let resp = route(
+        let resp = dispatch(
             &Method::POST,
             "/v1/sellers",
             "",
@@ -714,7 +785,7 @@ mod tests {
     #[test]
     fn create_seller_with_invalid_json_returns_400() {
         let state = empty_state();
-        let resp = route(&Method::POST, "/v1/sellers", "", b"not json", &state);
+        let resp = dispatch(&Method::POST, "/v1/sellers", "", b"not json", &state);
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -728,7 +799,7 @@ mod tests {
             "price_jpy": 50000,
             "condition": "new",
         });
-        let resp = route(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
+        let resp = dispatch(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let json = tokio_test_block_on(body_json(resp));
         assert_eq!(json["field"], "seller_id");
@@ -745,7 +816,7 @@ mod tests {
             "price_jpy": 1000,
             "condition": "new",
         });
-        let resp = route(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
+        let resp = dispatch(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let json = tokio_test_block_on(body_json(resp));
         assert!(json["message"].as_str().unwrap().contains("sofa"));
@@ -757,7 +828,7 @@ mod tests {
         let seller_id = register_individual_seller(&state);
         let product_id = register_product(&state, &seller_id, "北欧風ソファ", "sofa", 45000, "new");
 
-        let resp = route(&Method::GET, &format!("/v1/products/{product_id}"), "", b"", &state);
+        let resp = dispatch(&Method::GET, &format!("/v1/products/{product_id}"), "", b"", &state);
         assert_eq!(resp.status(), StatusCode::OK);
         let json = tokio_test_block_on(body_json(resp));
         assert_eq!(json["name"], "北欧風ソファ");
@@ -766,7 +837,7 @@ mod tests {
     #[test]
     fn get_unknown_product_returns_404_with_id_in_message() {
         let state = empty_state();
-        let resp = route(&Method::GET, "/v1/products/does-not-exist", "", b"", &state);
+        let resp = dispatch(&Method::GET, "/v1/products/does-not-exist", "", b"", &state);
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let json = tokio_test_block_on(body_json(resp));
         assert!(json["message"].as_str().unwrap().contains("does-not-exist"));
@@ -780,19 +851,19 @@ mod tests {
         register_product(&state, &seller_id, "中古の木製テーブル", "table", 8000, "used");
         register_product(&state, &seller_id, "高級ソファ", "sofa", 200000, "new");
 
-        let resp = route(&Method::GET, "/v1/products/search", "category=sofa", b"", &state);
+        let resp = dispatch(&Method::GET, "/v1/products/search", "category=sofa", b"", &state);
         let json = tokio_test_block_on(body_json(resp));
         assert_eq!(json["count"], 2);
 
-        let resp = route(&Method::GET, "/v1/products/search", "category=sofa&price_max=100000", b"", &state);
+        let resp = dispatch(&Method::GET, "/v1/products/search", "category=sofa&price_max=100000", b"", &state);
         let json = tokio_test_block_on(body_json(resp));
         assert_eq!(json["count"], 1);
 
-        let resp = route(&Method::GET, "/v1/products/search", "condition=used", b"", &state);
+        let resp = dispatch(&Method::GET, "/v1/products/search", "condition=used", b"", &state);
         let json = tokio_test_block_on(body_json(resp));
         assert_eq!(json["count"], 1);
 
-        let resp = route(&Method::GET, "/v1/products/search", "q=%E6%9C%A8%E8%A3%BD", b"", &state); // "木製"
+        let resp = dispatch(&Method::GET, "/v1/products/search", "q=%E6%9C%A8%E8%A3%BD", b"", &state); // "木製"
         let json = tokio_test_block_on(body_json(resp));
         assert_eq!(json["count"], 1);
     }
@@ -800,7 +871,7 @@ mod tests {
     #[test]
     fn search_with_invalid_price_returns_400() {
         let state = empty_state();
-        let resp = route(&Method::GET, "/v1/products/search", "price_min=abc", b"", &state);
+        let resp = dispatch(&Method::GET, "/v1/products/search", "price_min=abc", b"", &state);
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let json = tokio_test_block_on(body_json(resp));
         assert_eq!(json["field"], "price_min");
@@ -812,22 +883,22 @@ mod tests {
         let seller_id = register_individual_seller(&state);
         let product_id = register_product(&state, &seller_id, "椅子", "chair", 3000, "new");
 
-        let resp = route(&Method::POST, "/v1/carts", "", b"", &state);
+        let resp = dispatch(&Method::POST, "/v1/carts", "", b"", &state);
         assert_eq!(resp.status(), StatusCode::OK);
         let cart_id = tokio_test_block_on(body_json(resp))["id"].as_str().unwrap().to_string();
 
         let add_body = serde_json::json!({ "product_id": product_id, "quantity": 3 });
-        let resp = route(&Method::POST, &format!("/v1/carts/{cart_id}/items"), "", add_body.to_string().as_bytes(), &state);
+        let resp = dispatch(&Method::POST, &format!("/v1/carts/{cart_id}/items"), "", add_body.to_string().as_bytes(), &state);
         assert_eq!(resp.status(), StatusCode::OK);
 
-        let resp = route(&Method::GET, &format!("/v1/carts/{cart_id}"), "", b"", &state);
+        let resp = dispatch(&Method::GET, &format!("/v1/carts/{cart_id}"), "", b"", &state);
         let json = tokio_test_block_on(body_json(resp));
         assert_eq!(json["total_jpy"], 9000);
 
-        let resp = route(&Method::DELETE, &format!("/v1/carts/{cart_id}/items/{product_id}"), "", b"", &state);
+        let resp = dispatch(&Method::DELETE, &format!("/v1/carts/{cart_id}/items/{product_id}"), "", b"", &state);
         assert_eq!(resp.status(), StatusCode::OK);
 
-        let resp = route(&Method::GET, &format!("/v1/carts/{cart_id}"), "", b"", &state);
+        let resp = dispatch(&Method::GET, &format!("/v1/carts/{cart_id}"), "", b"", &state);
         let json = tokio_test_block_on(body_json(resp));
         assert_eq!(json["total_jpy"], 0);
     }
@@ -838,25 +909,25 @@ mod tests {
         let seller_id = register_individual_seller(&state);
         let product_id = register_product(&state, &seller_id, "椅子", "chair", 1000, "new");
         let add_body = serde_json::json!({ "product_id": product_id, "quantity": 1 });
-        let resp = route(&Method::POST, "/v1/carts/does-not-exist/items", "", add_body.to_string().as_bytes(), &state);
+        let resp = dispatch(&Method::POST, "/v1/carts/does-not-exist/items", "", add_body.to_string().as_bytes(), &state);
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]
     fn add_unknown_product_to_cart_returns_400() {
         let state = empty_state();
-        let resp = route(&Method::POST, "/v1/carts", "", b"", &state);
+        let resp = dispatch(&Method::POST, "/v1/carts", "", b"", &state);
         let cart_id = tokio_test_block_on(body_json(resp))["id"].as_str().unwrap().to_string();
 
         let add_body = serde_json::json!({ "product_id": "does-not-exist", "quantity": 1 });
-        let resp = route(&Method::POST, &format!("/v1/carts/{cart_id}/items"), "", add_body.to_string().as_bytes(), &state);
+        let resp = dispatch(&Method::POST, &format!("/v1/carts/{cart_id}/items"), "", add_body.to_string().as_bytes(), &state);
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]
     fn unknown_route_returns_404_with_endpoint_hint() {
         let state = empty_state();
-        let resp = route(&Method::GET, "/nonexistent", "", b"", &state);
+        let resp = dispatch(&Method::GET, "/nonexistent", "", b"", &state);
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let json = tokio_test_block_on(body_json(resp));
         assert!(json["message"].as_str().unwrap().contains("/v1/products/search"));
@@ -865,7 +936,7 @@ mod tests {
     #[test]
     fn unsupported_method_returns_405() {
         let state = empty_state();
-        let resp = route(&Method::PUT, "/v1/products/search", "", b"", &state);
+        let resp = dispatch(&Method::PUT, "/v1/products/search", "", b"", &state);
         assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
@@ -882,7 +953,7 @@ mod tests {
             "price_jpy": 1_500_000,
             "condition": "new",
         });
-        let resp = route(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
+        let resp = dispatch(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let json = tokio_test_block_on(body_json(resp));
         assert_eq!(json["field"], "vehicle_details");
@@ -904,7 +975,7 @@ mod tests {
                 "registration_number": "品川300 あ 12-34",
             },
         });
-        let resp = route(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
+        let resp = dispatch(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let json = tokio_test_block_on(body_json(resp));
         assert_eq!(json["field"], "vehicle_details.mileage_km");
@@ -929,7 +1000,7 @@ mod tests {
                 "has_accident_history": false,
             },
         });
-        let resp = route(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
+        let resp = dispatch(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
@@ -953,7 +1024,7 @@ mod tests {
                 "has_accident_history": false,
             },
         });
-        let resp = route(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
+        let resp = dispatch(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
@@ -968,7 +1039,7 @@ mod tests {
             "price_jpy": 3000,
             "condition": "used",
         });
-        let resp = route(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
+        let resp = dispatch(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let json = tokio_test_block_on(body_json(resp));
         assert_eq!(json["field"], "used_condition_note");
@@ -985,7 +1056,7 @@ mod tests {
             "price_jpy": 3000,
             "condition": "new",
         });
-        let resp = route(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
+        let resp = dispatch(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
@@ -1013,23 +1084,23 @@ mod tests {
             "vehicle_details": { "year": 2022, "mileage_km": 8000, "registration_number": "AAA-2" },
         });
         for body in [&old_car, &new_car] {
-            let resp = route(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
+            let resp = dispatch(&Method::POST, "/v1/products", "", body.to_string().as_bytes(), &state);
             assert_eq!(resp.status(), StatusCode::OK);
         }
         // 家具(vehicle_detailsなし)も1件登録し、年式フィルタで除外されることを確認する。
         register_product(&state, &seller_id, "椅子", "chair", 3000, "new");
 
-        let resp = route(&Method::GET, "/v1/products/search", "year_min=2015", b"", &state);
+        let resp = dispatch(&Method::GET, "/v1/products/search", "year_min=2015", b"", &state);
         let json = tokio_test_block_on(body_json(resp));
         assert_eq!(json["count"], 1);
         assert_eq!(json["results"][0]["name"], "新しいセダン");
 
-        let resp = route(&Method::GET, "/v1/products/search", "mileage_max=100000", b"", &state);
+        let resp = dispatch(&Method::GET, "/v1/products/search", "mileage_max=100000", b"", &state);
         let json = tokio_test_block_on(body_json(resp));
         assert_eq!(json["count"], 1);
         assert_eq!(json["results"][0]["name"], "新しいセダン");
 
-        let resp = route(&Method::GET, "/v1/products/search", "category=car", b"", &state);
+        let resp = dispatch(&Method::GET, "/v1/products/search", "category=car", b"", &state);
         let json = tokio_test_block_on(body_json(resp));
         assert_eq!(json["count"], 2);
     }
@@ -1037,9 +1108,25 @@ mod tests {
     #[test]
     fn search_with_invalid_year_min_returns_400() {
         let state = empty_state();
-        let resp = route(&Method::GET, "/v1/products/search", "year_min=abc", b"", &state);
+        let resp = dispatch(&Method::GET, "/v1/products/search", "year_min=abc", b"", &state);
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let json = tokio_test_block_on(body_json(resp));
         assert_eq!(json["field"], "year_min");
+    }
+
+    #[test]
+    fn connect_roundtrip_and_old_rest_is_404() {
+        let state = empty_state();
+        let r = route(&Method::POST, "/open_shop.Shop/CreateCart", "", b"{}", &state);
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = route(&Method::POST, "/open_shop.Shop/SearchProducts", "", br#"{"category":"sofa","price_max":100000}"#, &state);
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = route(&Method::POST, "/open_shop.Shop/GetProduct", "", br#"{"id":"nope"}"#, &state);
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let r = route(&Method::GET, "/open_shop.Shop/CreateCart", "", b"", &state);
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+        for (m, p) in [(Method::POST, "/v1/sellers"), (Method::POST, "/v1/products"), (Method::GET, "/v1/products/search"), (Method::POST, "/v1/carts")] {
+            assert_eq!(route(&m, p, "", b"{}", &state).status(), StatusCode::NOT_FOUND, "{p}");
+        }
     }
 }
